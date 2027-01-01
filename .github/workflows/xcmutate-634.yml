@@ -1,0 +1,110 @@
+name: xcmutate main, shards as in 0.23.0 (#634)
+on:
+  workflow_dispatch:
+  push:
+    branches: [xcmutate-634]
+permissions:
+  contents: read
+jobs:
+  # xcmutate at a pinned commit of main, built once for the jobs below.
+  build-main:
+    runs-on: ubuntu-latest
+    container: swift:6.3
+    timeout-minutes: 45
+    steps:
+      - name: Build xcmutate 81025096
+        shell: bash
+        run: |
+          set -eo pipefail
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null
+          git clone -q https://github.com/RyoHirota68/xcmutate "$RUNNER_TEMP/src"
+          cd "$RUNNER_TEMP/src" && git checkout -q 810250966db6f9b3a6de2c77650ece19acfe457f && git log -1 --oneline
+          swift build -c release --product xcmutate
+          mkdir -p "$RUNNER_TEMP/bin" && cp .build/release/xcmutate "$RUNNER_TEMP/bin/" && "$RUNNER_TEMP/bin/xcmutate" --version
+      - uses: actions/upload-artifact@v6
+        with:
+          name: xcmutate-main-bin
+          path: ${{ runner.temp }}/bin
+  shard:
+    needs: build-main
+    if: github.repository_owner == 'RyoHirota68'
+    runs-on: ubuntu-24.04
+    container: swift:6.3
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1,2,3,4]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: xcmutate-main-bin
+          path: ${{ runner.temp }}/xcm
+      - name: Install xcmutate main
+        shell: bash
+        run: chmod +x "$RUNNER_TEMP/xcm/xcmutate" && "$RUNNER_TEMP/xcm/xcmutate" --version && echo "$RUNNER_TEMP/xcm" >> "$GITHUB_PATH"
+      - run: mkdir -p "$RUNNER_TEMP/reports"
+        shell: bash
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        shell: bash
+      - name: List
+        run: |
+          xcmutate list > "$RUNNER_TEMP/reports/list.txt" 2>&1 || echo "list exit $?"
+          tail -2 "$RUNNER_TEMP/reports/list.txt"
+      - name: Run shard ${{ matrix.shard }}
+        run: |
+          s=$(date +%s)
+          set +e
+          xcmutate run --package . --runner swiftpm --shard ${{ matrix.shard }}/4 --max-mutants 1200 --time-limit 4h \
+            --report json:"$RUNNER_TEMP/reports/shard.json" --report html:"$RUNNER_TEMP/reports/shard.html" \
+            > "$RUNNER_TEMP/reports/run.txt" 2>&1
+          echo "exit $? after $(( $(date +%s)-s )) s" | tee -a "$RUNNER_TEMP/reports/run.txt"
+          tail -40 "$RUNNER_TEMP/reports/run.txt"
+          cp -r .xcmutate "$RUNNER_TEMP/reports/work-logs" 2>/dev/null || true
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/reports
+  merge:
+    needs: [build-main, shard]
+    if: always() && github.repository_owner == 'RyoHirota68'
+    runs-on: ubuntu-24.04
+    container: swift:6.3
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: xcmutate-main-bin
+          path: ${{ runner.temp }}/xcm
+      - name: Install xcmutate main
+        shell: bash
+        run: chmod +x "$RUNNER_TEMP/xcm/xcmutate" && "$RUNNER_TEMP/xcm/xcmutate" --version && echo "$RUNNER_TEMP/xcm" >> "$GITHUB_PATH"
+      - run: mkdir -p "$RUNNER_TEMP/reports"
+        shell: bash
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        shell: bash
+      - uses: actions/download-artifact@v7
+        with:
+          path: shards
+          pattern: shard-*
+      - name: Merge
+        run: |
+          ls shards
+          xcmutate merge --root . shards/*/shard.json --report json:"$RUNNER_TEMP/reports/merged.json" --report html:"$RUNNER_TEMP/reports/merged.html" 2>&1 | tee "$RUNNER_TEMP/reports/merge.txt"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: merged
+          path: ${{ runner.temp }}/reports
